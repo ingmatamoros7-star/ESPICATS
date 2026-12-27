@@ -1,11 +1,18 @@
 name: backup ESPICATS DB
-# Respalda la base de datos de ESPICATS (Render free tier, sin disco persistente).
-# Flujo: login como admin → exportar DB como JSON → commit al branch "backups".
-# Al reiniciar la app tras un redeploy, esta restaura desde el último backup.
+# Pide a la app que suba su respaldo a la rama "backups" y comprueba que llegó.
+# La app ya guarda la base comprimida (latest-backup.json.gz) con su propio token;
+# este workflow solo la despierta, la obliga a respaldar y verifica el resultado.
+# No copia datos al repositorio.
+#
+# Requiere el secreto de Actions ADMIN_PASSWORD (contraseña del usuario admin de
+# ESPICATS). Opcional: ADMIN_USERNAME si el usuario admin no se llama "admin".
 on:
   schedule:
     - cron: '0 */2 * * *'   # cada 2 horas
   workflow_dispatch: {}       # disparo manual desde GitHub
+
+permissions:
+  contents: read
 
 env:
   APP_URL: https://espicats.onrender.com
@@ -14,85 +21,67 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: backups
-          fetch-depth: 1
-
-      - name: Login y obtener token JWT
-        id: auth
+      - name: Comprobar que existe el secreto
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
         run: |
-          RESP=$(curl -s -X POST "$APP_URL/api/auth/login" \
-            -H "Content-Type: application/json" \
-            -d "{\"username\":\"admin\",\"password\":\"${{ secrets.ADMIN_PASSWORD }}\"}")
-          TOKEN=$(echo "$RESP" | jq -r '.token // empty')
-          if [ -z "$TOKEN" ]; then
-            echo "::warning::No se pudo obtener token de login. La app puede estar dormida."
-            # Intentar despertar y reintentar
-            curl -s "$APP_URL/login.html" > /dev/null
-            sleep 30
-            RESP=$(curl -s -X POST "$APP_URL/api/auth/login" \
-              -H "Content-Type: application/json" \
-              -d "{\"username\":\"admin\",\"password\":\"${{ secrets.ADMIN_PASSWORD }}\"}")
-            TOKEN=$(echo "$RESP" | jq -r '.token // empty')
-          fi
-          if [ -z "$TOKEN" ]; then
-            echo "::error::Login fallido tras reintentos."
+          if [ -z "$ADMIN_PASSWORD" ]; then
+            echo "::error::Falta el secreto ADMIN_PASSWORD. Agrégalo en Settings → Secrets and variables → Actions."
             exit 1
           fi
+
+      - name: Despertar la app
+        run: |
+          # Render (plan free) puede tardar hasta ~1 min en arrancar.
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$APP_URL/login.html" || echo 000)
+            echo "Intento $i -> HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 15
+          done
+          echo "::error::La app no respondió después de ~3 minutos."
+          exit 1
+
+      - name: Iniciar sesión como admin
+        id: auth
+        env:
+          ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          # Un solo intento: reintentar con una contraseña errónea podría bloquear al admin.
+          BODY=$(jq -n --arg u "${ADMIN_USERNAME:-admin}" --arg p "$ADMIN_PASSWORD" '{username:$u,password:$p}')
+          RESP=$(curl -s -X POST "$APP_URL/api/auth/login" \
+            -H "Content-Type: application/json" -d "$BODY" --max-time 60)
+          TOKEN=$(echo "$RESP" | jq -r '.token // empty' 2>/dev/null || true)
+          if [ -z "$TOKEN" ]; then
+            echo "::error::La app rechazó el inicio de sesión. Revisa que ADMIN_PASSWORD sea la contraseña actual del admin."
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
           echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
 
-      - name: Forzar backup y descargar
+      - name: Pedir el respaldo a la app
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          # Disparar backup externo desde la API
           RESP=$(curl -s -X POST "$APP_URL/api/backup/push" \
-            -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" \
-            -H "Content-Type: application/json" \
-            --max-time 60)
-          echo "Push response: $RESP"
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" --max-time 90)
+          OK=$(echo "$RESP" | jq -r '.ok // false' 2>/dev/null || echo false)
+          if [ "$OK" != "true" ]; then
+            echo "::error::La app no pudo subir el respaldo: $(echo "$RESP" | jq -r '.error // "respuesta inesperada"' 2>/dev/null)"
+            exit 1
+          fi
+          echo "Respaldo subido: $(echo "$RESP" | jq -r '.meta.total_rows') registros, $(echo "$RESP" | jq -r '.meta.exported_at')"
 
-          # También guardar una copia vía export directo
-          # (por si el push a GitHub desde la app falla por falta de token)
-          curl -s "$APP_URL/api/backup/status" \
-            -H "Authorization: Bearer ${{ steps.auth.outputs.token }}" | jq .
-
-      - name: Exportar DB como JSON local
+      - name: Verificar que el respaldo llegó a la rama "backups"
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Descargar las tablas principales como JSON usando la API existente
-          TOKEN="${{ steps.auth.outputs.token }}"
-          AUTH="Authorization: Bearer $TOKEN"
-
-          mkdir -p data
-
-          # Exportar endpoints que devuelven listados
-          for EP in clientes vehiculos conductores guias operaciones pagos; do
-            curl -s "$APP_URL/api/$EP" -H "$AUTH" > "data/${EP}.json" 2>/dev/null || echo "[]" > "data/${EP}.json"
-          done
-
-          # Exportar envíos, manifiestos, caja, sucursales, tarifas
-          for EP in envios manifiestos caja/movimientos sucursales tarifas; do
-            FNAME=$(echo "$EP" | tr '/' '-')
-            curl -s "$APP_URL/api/$EP" -H "$AUTH" > "data/${FNAME}.json" 2>/dev/null || echo "[]" > "data/${FNAME}.json"
-          done
-
-          # Exportar configuración
-          curl -s "$APP_URL/api/config" > "data/config.json" 2>/dev/null || echo "{}" > "data/config.json"
-
-          # Metadata
-          echo "{\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"source\":\"github-action\"}" > data/meta.json
-
-          ls -la data/
-
-      - name: Commit backup
-        run: |
-          git config user.name "ESPICATS Backup Bot"
-          git config user.email "backup@espicats.local"
-          git add data/
-          if git diff --cached --quiet; then
-            echo "Sin cambios en los datos."
-          else
-            ROWS=$(cat data/*.json | jq -s 'map(if type == "array" then length else 0 end) | add' 2>/dev/null || echo "?")
-            git commit -m "backup: $(date -u +%Y-%m-%d\ %H:%M) UTC — ${ROWS} registros"
-            git push origin backups
-            echo "✅ Backup committeado al branch backups."
+          WHEN=$(gh api "repos/${{ github.repository }}/commits?sha=backups&path=latest-backup.json.gz&per_page=1" --jq '.[0].commit.committer.date')
+          AGE=$(( $(date +%s) - $(date -d "$WHEN" +%s) ))
+          echo "Último respaldo en la rama: $WHEN (hace ${AGE}s)"
+          if [ "$AGE" -gt 600 ]; then
+            echo "::error::El último respaldo en la rama backups tiene más de 10 minutos."
+            exit 1
           fi
