@@ -1,0 +1,87 @@
+name: backup ESPICATS DB
+# Pide a la app que suba su respaldo a la rama "backups" y comprueba que llegó.
+# La app ya guarda la base comprimida (latest-backup.json.gz) con su propio token;
+# este workflow solo la despierta, la obliga a respaldar y verifica el resultado.
+# No copia datos al repositorio.
+#
+# Requiere el secreto de Actions ADMIN_PASSWORD (contraseña del usuario admin de
+# ESPICATS). Opcional: ADMIN_USERNAME si el usuario admin no se llama "admin".
+on:
+  schedule:
+    - cron: '0 */2 * * *'   # cada 2 horas
+  workflow_dispatch: {}       # disparo manual desde GitHub
+
+permissions:
+  contents: read
+
+env:
+  APP_URL: https://espicats.onrender.com
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comprobar que existe el secreto
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          if [ -z "$ADMIN_PASSWORD" ]; then
+            echo "::error::Falta el secreto ADMIN_PASSWORD. Agrégalo en Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+
+      - name: Despertar la app
+        run: |
+          # Render (plan free) puede tardar hasta ~1 min en arrancar.
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$APP_URL/login.html" || echo 000)
+            echo "Intento $i -> HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 15
+          done
+          echo "::error::La app no respondió después de ~3 minutos."
+          exit 1
+
+      - name: Iniciar sesión como admin
+        id: auth
+        env:
+          ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          # Un solo intento: reintentar con una contraseña errónea podría bloquear al admin.
+          BODY=$(jq -n --arg u "${ADMIN_USERNAME:-admin}" --arg p "$ADMIN_PASSWORD" '{username:$u,password:$p}')
+          RESP=$(curl -s -X POST "$APP_URL/api/auth/login" \
+            -H "Content-Type: application/json" -d "$BODY" --max-time 60)
+          TOKEN=$(echo "$RESP" | jq -r '.token // empty' 2>/dev/null || true)
+          if [ -z "$TOKEN" ]; then
+            echo "::error::La app rechazó el inicio de sesión. Revisa que ADMIN_PASSWORD sea la contraseña actual del admin."
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Pedir el respaldo a la app
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          RESP=$(curl -s -X POST "$APP_URL/api/backup/push" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" --max-time 90)
+          OK=$(echo "$RESP" | jq -r '.ok // false' 2>/dev/null || echo false)
+          if [ "$OK" != "true" ]; then
+            echo "::error::La app no pudo subir el respaldo: $(echo "$RESP" | jq -r '.error // "respuesta inesperada"' 2>/dev/null)"
+            exit 1
+          fi
+          echo "Respaldo subido: $(echo "$RESP" | jq -r '.meta.total_rows') registros, $(echo "$RESP" | jq -r '.meta.exported_at')"
+
+      - name: Verificar que el respaldo llegó a la rama "backups"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WHEN=$(gh api "repos/${{ github.repository }}/commits?sha=backups&path=latest-backup.json.gz&per_page=1" --jq '.[0].commit.committer.date')
+          AGE=$(( $(date +%s) - $(date -d "$WHEN" +%s) ))
+          echo "Último respaldo en la rama: $WHEN (hace ${AGE}s)"
+          if [ "$AGE" -gt 600 ]; then
+            echo "::error::El último respaldo en la rama backups tiene más de 10 minutos."
+            exit 1
+          fi
