@@ -1,11 +1,9 @@
 name: backup ESPICATS DB
-# Pide a la app que suba su respaldo a la rama "backups" y comprueba que llegó.
-# La app ya guarda la base comprimida (latest-backup.json.gz) con su propio token;
-# este workflow solo la despierta, la obliga a respaldar y verifica el resultado.
-# No copia datos al repositorio.
-#
-# Requiere el secreto de Actions ADMIN_PASSWORD (contraseña del usuario admin de
-# ESPICATS). Opcional: ADMIN_USERNAME si el usuario admin no se llama "admin".
+# Vigila el respaldo que la app sube sola a la rama "backups"
+# (latest-backup.json.gz, cada 30 min y 2 min después de cada arranque).
+# No necesita contraseñas ni secretos: despierta la app si hace falta y
+# comprueba con el token de GitHub que la copia es reciente y no está vacía.
+# Si algo falla, el aviso de GitHub dice exactamente qué.
 on:
   schedule:
     - cron: '0 */2 * * *'   # cada 2 horas
@@ -16,72 +14,62 @@ permissions:
 
 env:
   APP_URL: https://espicats.onrender.com
+  MAX_EDAD_MIN: 35            # la app respalda cada 30 min mientras está despierta
 
 jobs:
-  backup:
+  vigilar:
     runs-on: ubuntu-latest
     steps:
-      - name: Comprobar que existe el secreto
-        env:
-          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
-        run: |
-          if [ -z "$ADMIN_PASSWORD" ]; then
-            echo "::error::Falta el secreto ADMIN_PASSWORD. Agrégalo en Settings → Secrets and variables → Actions."
-            exit 1
-          fi
-
-      - name: Despertar la app
-        run: |
-          # Render (plan free) puede tardar hasta ~1 min en arrancar.
-          for i in $(seq 1 12); do
-            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$APP_URL/login.html" || echo 000)
-            echo "Intento $i -> HTTP $code"
-            [ "$code" = "200" ] && exit 0
-            sleep 15
-          done
-          echo "::error::La app no respondió después de ~3 minutos."
-          exit 1
-
-      - name: Iniciar sesión como admin
-        id: auth
-        env:
-          ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
-          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
-        run: |
-          # Un solo intento: reintentar con una contraseña errónea podría bloquear al admin.
-          BODY=$(jq -n --arg u "${ADMIN_USERNAME:-admin}" --arg p "$ADMIN_PASSWORD" '{username:$u,password:$p}')
-          RESP=$(curl -s -X POST "$APP_URL/api/auth/login" \
-            -H "Content-Type: application/json" -d "$BODY" --max-time 60)
-          TOKEN=$(echo "$RESP" | jq -r '.token // empty' 2>/dev/null || true)
-          if [ -z "$TOKEN" ]; then
-            echo "::error::La app rechazó el inicio de sesión. Revisa que ADMIN_PASSWORD sea la contraseña actual del admin."
-            exit 1
-          fi
-          echo "::add-mask::$TOKEN"
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
-
-      - name: Pedir el respaldo a la app
-        env:
-          TOKEN: ${{ steps.auth.outputs.token }}
-        run: |
-          RESP=$(curl -s -X POST "$APP_URL/api/backup/push" \
-            -H "Authorization: Bearer $TOKEN" \
-            -H "Content-Type: application/json" --max-time 90)
-          OK=$(echo "$RESP" | jq -r '.ok // false' 2>/dev/null || echo false)
-          if [ "$OK" != "true" ]; then
-            echo "::error::La app no pudo subir el respaldo: $(echo "$RESP" | jq -r '.error // "respuesta inesperada"' 2>/dev/null)"
-            exit 1
-          fi
-          echo "Respaldo subido: $(echo "$RESP" | jq -r '.meta.total_rows') registros, $(echo "$RESP" | jq -r '.meta.exported_at')"
-
-      - name: Verificar que el respaldo llegó a la rama "backups"
+      - name: Revisar la edad del último respaldo
+        id: edad
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           WHEN=$(gh api "repos/${{ github.repository }}/commits?sha=backups&path=latest-backup.json.gz&per_page=1" --jq '.[0].commit.committer.date')
-          AGE=$(( $(date +%s) - $(date -d "$WHEN" +%s) ))
-          echo "Último respaldo en la rama: $WHEN (hace ${AGE}s)"
-          if [ "$AGE" -gt 600 ]; then
-            echo "::error::El último respaldo en la rama backups tiene más de 10 minutos."
+          EDAD=$(( ( $(date +%s) - $(date -d "$WHEN" +%s) ) / 60 ))
+          echo "Último respaldo: $WHEN (hace $EDAD min)"
+          echo "edad=$EDAD" >> "$GITHUB_OUTPUT"
+
+      - name: Despertar la app y esperar un respaldo nuevo
+        if: fromJSON(steps.edad.outputs.edad) > fromJSON(env.MAX_EDAD_MIN)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          INICIO=$(date +%s)
+          # Render (plan free) puede tardar ~1 min en arrancar.
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$APP_URL/login.html" || echo 000)
+            echo "Despertar intento $i -> HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          if [ "$code" != "200" ]; then
+            echo "::error::La app no respondió después de ~3 minutos."
+            exit 1
+          fi
+          # Al arrancar, la app sube un respaldo a los 2 min. Esperamos hasta ~6 min.
+          for i in $(seq 1 24); do
+            WHEN=$(gh api "repos/${{ github.repository }}/commits?sha=backups&path=latest-backup.json.gz&per_page=1" --jq '.[0].commit.committer.date')
+            if [ "$(date -d "$WHEN" +%s)" -ge "$INICIO" ]; then
+              echo "Respaldo nuevo recibido: $WHEN"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::La app está despierta pero no subió un respaldo nuevo en 6 minutos. Revisa GITHUB_BACKUP_TOKEN en Render y los logs de la app."
+          exit 1
+
+      - name: Comprobar que el respaldo no está vacío
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${{ github.repository }}/contents/latest-backup.json.gz?ref=backups" > /tmp/b.gz
+          FILAS=$(gunzip -c /tmp/b.gz | jq -r '.__meta.total_rows // 0')
+          FECHA=$(gunzip -c /tmp/b.gz | jq -r '.__meta.exported_at // "?"')
+          rm -f /tmp/b.gz
+          echo "Respaldo de $FECHA con $FILAS registros."
+          if [ "${FILAS:-0}" -le 0 ]; then
+            echo "::error::El respaldo más reciente está vacío (0 registros)."
             exit 1
           fi
